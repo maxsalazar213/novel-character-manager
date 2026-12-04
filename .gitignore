@@ -6,6 +6,8 @@ __pycache__/
 *.db-*
 *.spec
 build/
+build-*/
+release-*/
 dist/
 packaging-deps/
 *.exe
@@ -13,4 +15,4 @@ import_initial.py
 upgrade_private.py
 使用说明.md
 启动人设管理器.cmd
-
+preview_workspace.py
