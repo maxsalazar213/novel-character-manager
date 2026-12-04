@@ -2,7 +2,7 @@
 
 > 让故事自由生长，让资料井井有条。
 
-**当前源码版本：v2.7.0**
+**当前版本：v2.7.0** · [下载 Windows EXE](https://github.com/maxsalazar213/novel-character-manager/raw/a6b1d4e48399c699530e6e3be3d839ae20845b0e/downloads/NovelManager-2.7.exe)
 
 一个为长篇小说作者打造的轻量 Windows 写作资料工作台。从第一位角色到跨越数十年的故事，用同一份档案持续管理人物成长、人物关系、地点和幻想生物。
 
@@ -31,7 +31,7 @@
 
 ## 快速开始
 
-1. 使用下文的源码运行或 Windows 打包方法体验当前版本；也可以从 [历史发布版本](https://github.com/maxsalazar213/novel-character-manager/releases) 下载已上传的 EXE（目前为 v2.1.0）。
+1. [下载 NovelManager-2.7.exe](https://github.com/maxsalazar213/novel-character-manager/raw/a6b1d4e48399c699530e6e3be3d839ae20845b0e/downloads/NovelManager-2.7.exe)，双击打开。也可以从下文的源码运行或自行打包。
 2. 新建一位人物，在固定人设页填写长期特征。
 3. 切换到变动人设页，记录当前身份、认知与状态；故事进入新阶段时点击「新建版本」。
 4. 在人物关系页建立人物之间的联系，或在关系图谱中探索。
@@ -49,6 +49,8 @@
 拖动条目到文件夹中央移入目录，拖到其他条目上方或下方调整顺序。图谱中拖动空白处可平移，拖动人物节点可微调布局；点击「自动布局」恢复自动安排。
 
 升级时，先关闭旧程序，将新版放在原数据库旁，再打开新版。
+
+Windows 下载文件 SHA-256：`c90cd4fc434f8ae999f1c10d5573a76924e964c7b4b64d2f0b91ec7f8af8d8b8`。
 
 ## 从源码运行
 
