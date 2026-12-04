@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.spec
+build/
+dist/
+packaging-deps/
+*.exe
+import_initial.py
+upgrade_private.py
+使用说明.md
+启动人设管理器.cmd
+
