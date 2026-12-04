@@ -4,7 +4,7 @@ import json, math, sqlite3, sys, tempfile, uuid
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, simpledialog
+from tkinter import ttk, messagebox, filedialog, simpledialog, colorchooser, font as tkfont
 
 BASE = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
 FIXED = [('position','人物定位'),('appearance','外貌特征'),('personality','性格底色'),('habits','行为习惯'),('background','人物背景'),('notes','备注')]
@@ -12,6 +12,8 @@ DYNAMIC = [('identity','当前身份与状态'),('cognition','当前认知'),('m
 PLACES = [('overview','地点概述'),('layout','空间布局'),('visual','视觉与概念'),('smell','气味'),('sound','声音'),('atmosphere','氛围'),('changes','当前状态／变化'),('notes','备注')]
 BEASTS = [('appearance','外貌'),('attribute','属性／系别'),('rank','等级'),('abilities','能力'),('limits','限制'),('consciousness','自主意识'),('behavior','行为习惯'),('notes','备注')]
 TEMPLATES={'fixed':FIXED,'dynamic':DYNAMIC,'place':PLACES,'beast':BEASTS}
+META=[('name','角色名'),('age','初登场年龄～结局年龄'),('faction','阵营'),('attribute','属性'),('group_name','列表分类')]
+INPUT_TYPES={'text':'单行文字','paragraph':'多行文字','choice':'下拉选项'}
 THEMES={
  '雾蓝':('#edf3f8','#ffffff','#243746','#5b7285','#216b92','#dcebf4'),
  '墨夜':('#151c29','#202b3d','#e5eef9','#a5b7cd','#758ded','#344563'),
@@ -45,8 +47,22 @@ class DB:
         r=self.row('SELECT value FROM settings WHERE key=?',(key,));return json.loads(r['value']) if r else default
     def set(self,key,value):self.write('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,dump(value)))
     def fields(self,key,all_fields=False):
-        fields=self.get('template:'+key,[{'key':k,'label':l,'visible':True} for k,l in TEMPLATES[key]])
-        return fields if all_fields else [(x['key'],x['label']) for x in fields if x.get('visible',True)]
+        defaults=META if key=='meta' else TEMPLATES.get(key,[('overview','内容'),('notes','备注')])
+        fields=self.get('template:'+key,[{'key':k,'label':l,'visible':k!='group_name','type':'text' if key=='meta' else 'paragraph'} for k,l in defaults])
+        return fields if all_fields else [x for x in fields if x.get('visible',True)]
+    def pages(self):
+        pages=self.get('pages',None)
+        if pages is None:
+            pages=[{'id':'characters','name':'人设','visible':True,'color':''}]
+            for kind,label in [('place','地点图鉴'),('beast','异兽图鉴')]:
+                if self.row('SELECT id FROM encyclopedia WHERE kind=? LIMIT 1',(kind,)):
+                    pages.append({'id':kind,'name':label,'visible':True,'color':''})
+            # Recover any previously created custom pages from their entries.
+            for r in self.rows('SELECT DISTINCT kind FROM encyclopedia'):
+                if r['kind'] not in {p['id'] for p in pages}:
+                    pages.append({'id':r['kind'],'name':r['kind'],'visible':True,'color':''})
+            self.set('pages',pages)
+        return pages
     def options(self,key):
         configured=self.get('options:'+key,[])
         col={'faction':'faction','attribute':'attribute','group':'group_name'}[key]
@@ -105,13 +121,21 @@ class Scroll(ttk.Frame):
 
 class Form:
     def __init__(self,parent,fields,theme,changed,columns=1):
-        self.fields={};self.changed=changed;self.loading=False
-        for i,(key,label) in enumerate(fields):
+        self.fields={};self.variables={};self.definitions={};self.changed=changed;self.loading=False
+        for i,definition in enumerate(fields):
+            spec=definition if isinstance(definition,dict) else dict(key=definition[0],label=definition[1],type='paragraph')
+            key,label=spec['key'],spec['label'];self.definitions[key]=spec
             col=i%columns;row=i//columns*2
             ttk.Label(parent,text=label,style='Field.TLabel').grid(row=row,column=col,sticky='w',padx=6,pady=(8,3))
-            t=tk.Text(parent,wrap='word',height=3,undo=True,relief='flat',bd=0,padx=9,pady=7,font=('Microsoft YaHei UI',10),bg=theme[1],fg=theme[2],insertbackground=theme[2],highlightthickness=1,highlightbackground=theme[5],highlightcolor=theme[4])
+            if spec.get('type','paragraph')=='paragraph':
+                t=tk.Text(parent,wrap='word',height=3,undo=True,relief='flat',bd=0,padx=9,pady=7,bg=theme[1],fg=theme[2],insertbackground=theme[2],highlightthickness=1,highlightbackground=theme[5],highlightcolor=theme[4])
+                t.bind('<<Modified>>',lambda e,w=t:self.modified(w));t.edit_modified(False)
+            else:
+                var=tk.StringVar();self.variables[key]=var
+                t=ttk.Combobox(parent,textvariable=var,values=spec.get('options',[])) if spec.get('type')=='choice' else ttk.Entry(parent,textvariable=var)
+                var.trace_add('write',lambda *_:self.changed() if not self.loading else None)
             t.grid(row=row+1,column=col,sticky='ew',padx=6,pady=(0,5));parent.columnconfigure(col,weight=1)
-            t.bind('<<Modified>>',lambda e,w=t:self.modified(w));t.edit_modified(False);self.fields[key]=t
+            self.fields[key]=t
     def modified(self,w):
         if w.edit_modified():
             w.edit_modified(False)
@@ -120,23 +144,104 @@ class Form:
         self.loading=True
         try:
             for k,t in self.fields.items():
-                t.configure(state='normal');t.delete('1.0','end');t.insert('1.0',data.get(k,''));t.edit_modified(False);t.configure(state='disabled' if readonly else 'normal')
+                t.configure(state='normal')
+                if isinstance(t,tk.Text):
+                    t.delete('1.0','end');t.insert('1.0',data.get(k,''));t.edit_modified(False);t.configure(state='disabled' if readonly else 'normal')
+                else:
+                    self.variables[k].set(data.get(k,''))
+                    spec=self.definitions[k]
+                    if isinstance(t,ttk.Combobox):
+                        t.configure(values=list(dict.fromkeys(spec.get('options',[])+[data.get(k,'')])) )
+                        t.configure(state='disabled' if readonly else ('normal' if spec.get('allow_custom',True) else 'readonly'))
+                    else:t.configure(state='readonly' if readonly else 'normal')
         finally:self.loading=False
-    def get(self):return {k:t.get('1.0','end-1c').strip() for k,t in self.fields.items()}
+    def get(self):return {k:(t.get('1.0','end-1c') if isinstance(t,tk.Text) else self.variables[k].get()).strip() for k,t in self.fields.items()}
+
+class GraphView(ttk.Frame):
+    """Zoom around the pointer; data coordinates remain stable during pan/zoom."""
+    def __init__(self,parent,people,edges,selected,theme,on_person,on_relation,all_mode=False):
+        super().__init__(parent);self.theme=theme;self.people=people;self.edges=edges;self.selected=selected
+        self.on_person=on_person;self.on_relation=on_relation;self.scale=1.;self.all_mode=all_mode
+        bar=ttk.Frame(self);bar.pack(fill='x')
+        ttk.Button(bar,text='−',width=3,command=lambda:self.zoom(self.scale/1.2)).pack(side='left')
+        self.percent=tk.StringVar(value='100%');ttk.Label(bar,textvariable=self.percent,width=6,anchor='center').pack(side='left')
+        ttk.Button(bar,text='＋',width=3,command=lambda:self.zoom(self.scale*1.2)).pack(side='left')
+        ttk.Button(bar,text='适应窗口',command=self.fit).pack(side='left',padx=5)
+        ttk.Button(bar,text='100%',command=lambda:self.zoom(1.)).pack(side='left')
+        ttk.Label(bar,text='滚轮缩放 · 拖动平移 · 点击人物或连线',style='Muted.TLabel').pack(side='left',padx=8)
+        box=ttk.Frame(self);box.pack(fill='both',expand=True,pady=8)
+        self.can=tk.Canvas(box,bg=theme[1],highlightthickness=0)
+        sy=ttk.Scrollbar(box,orient='vertical',command=self.can.yview);sx=ttk.Scrollbar(box,orient='horizontal',command=self.can.xview)
+        sx.pack(side='bottom',fill='x');sy.pack(side='right',fill='y');self.can.pack(fill='both',expand=True)
+        self.can.configure(xscrollcommand=sx.set,yscrollcommand=sy.set)
+        nodes=set(people);self.size=max(600,math.ceil(120*len(nodes)/math.pi)+180)
+        center=self.size/2;radius=center-85;rest=sorted(nodes,key=lambda n:people[n]);self.coords={}
+        if not all_mode and selected in rest:self.coords[selected]=(center,center);rest.remove(selected)
+        for i,n in enumerate(rest):
+            a=2*math.pi*i/max(1,len(rest))-math.pi/2;self.coords[n]=(center+radius*math.cos(a),center+radius*math.sin(a))
+        self.can.bind('<MouseWheel>',lambda e:self.zoom(self.scale*(1.12 if e.delta>0 else 1/1.12),e.x,e.y))
+        self.can.bind('<ButtonPress-1>',self.press);self.can.bind('<B1-Motion>',self.drag);self.can.bind('<ButtonRelease-1>',self.release)
+        self.can.bind('<ButtonPress-2>',lambda e:self.can.scan_mark(e.x,e.y));self.can.bind('<B2-Motion>',lambda e:self.can.scan_dragto(e.x,e.y,gain=1))
+        self.draw();self.after_idle(self.fit)
+    def draw(self):
+        c=self.can;s=self.scale;c.delete('all');bg,panel,fg,muted,accent,soft=self.theme
+        base=tkfont.nametofont('TkDefaultFont');family=base.actual('family');size=base.actual('size')
+        for pid,a,b,label in self.edges:
+            x,y=self.coords[a];xx,yy=self.coords[b];tag='edge:'+str(pid)
+            c.create_line(x*s,y*s,xx*s,yy*s,fill=muted,width=max(1,2*s),activewidth=max(4,4*s),tags=tag)
+            if not self.all_mode or len(self.coords)<15:
+                c.create_text((x+xx)*s/2,(y+yy)*s/2,text=label,fill=fg,font=(family,max(6,round((size-1)*s))),tags=tag)
+        for n,(x,y) in self.coords.items():
+            tag='node:'+str(n);fill=accent if n==self.selected else soft
+            c.create_oval((x-52)*s,(y-26)*s,(x+52)*s,(y+26)*s,fill=fill,outline=accent,tags=tag)
+            c.create_text(x*s,y*s,text=self.people[n],fill='white' if n==self.selected else fg,width=96*s,font=(family,max(6,round(size*s)),'bold'),tags=tag)
+        self.percent.set(f'{round(s*100)}%');c.update_idletasks();self.region()
+    def region(self):
+        w,h=self.can.winfo_width(),self.can.winfo_height();extent=self.size*self.scale
+        self.bounds=(-w,-h,extent+w,extent+h);self.can.configure(scrollregion=self.bounds)
+    def move_to(self,left,top):
+        a,b,c,d=self.bounds;self.can.xview_moveto((left-a)/(c-a));self.can.yview_moveto((top-b)/(d-b))
+    def zoom(self,value,x=None,y=None):
+        value=max(.2,min(3.,value));c=self.can
+        if x is None:x=c.winfo_width()/2
+        if y is None:y=c.winfo_height()/2
+        px,py=c.canvasx(x)/self.scale,c.canvasy(y)/self.scale
+        self.scale=value;self.draw();self.move_to(px*value-x,py*value-y);return 'break'
+    def fit(self):
+        if not self.winfo_exists():return
+        self.can.update_idletasks();w,h=self.can.winfo_width(),self.can.winfo_height()
+        self.scale=max(.2,min(1.,min(max(100,w-30),max(100,h-30))/self.size));self.draw()
+        self.move_to((self.size*self.scale-w)/2,(self.size*self.scale-h)/2)
+    def press(self,e):
+        self.start=(e.x,e.y);self.moved=False;self.can.scan_mark(e.x,e.y)
+    def drag(self,e):
+        if abs(e.x-self.start[0])+abs(e.y-self.start[1])>4:self.moved=True
+        if self.moved:self.can.scan_dragto(e.x,e.y,gain=1);self.can.configure(cursor='fleur')
+    def release(self,e):
+        self.can.configure(cursor='')
+        if getattr(self,'moved',False):return
+        current=self.can.find_withtag('current')
+        for tag in self.can.gettags(current[0]) if current else ():
+            if tag.startswith('node:'):self.on_person(int(tag[5:]));break
+            if tag.startswith('edge:'):self.on_relation(int(tag[5:]));break
 
 class App:
     def __init__(self,root,db):
         self.root=root;self.db=db;self.cid=None;self.page='fixed';self.eid=None;self.job=None;self.save_callback=None;self.loading=False;self.selected_version=None
-        self.theme_name=db.get('theme','雾蓝');self.theme=THEMES.get(self.theme_name,THEMES['雾蓝']);self.grouping=db.get('grouping','自定义分组')
-        root.title('小说人设管理');root.geometry('1240x850');root.minsize(980,690);root.protocol('WM_DELETE_WINDOW',self.close)
-        root.option_add('*Font',('Microsoft YaHei UI',10));self.build()
+        self.theme_name=db.get('theme','雾蓝');self.theme=THEMES.get(self.theme_name,THEMES['雾蓝']);self.grouping=db.get('list_grouping','姓名')
+        self.active_page='characters';self.subpage='fixed';self.settings_scope=None;self.graph_mode='当前人物'
+        root.title('小说人设管理');root.geometry('1400x900');root.minsize(1060,700);root.protocol('WM_DELETE_WINDOW',self.close)
+        self.build()
     def style(self):
         bg,panel,fg,muted,accent,soft=self.theme;s=ttk.Style(self.root);s.theme_use('clam')
-        s.configure('.',background=bg,foreground=fg,font=('Microsoft YaHei UI',10));s.configure('TFrame',background=bg);s.configure('TLabel',background=bg,foreground=fg)
-        s.configure('Field.TLabel',font=('Microsoft YaHei UI',10,'bold'));s.configure('Muted.TLabel',foreground=muted);s.configure('Title.TLabel',font=('Microsoft YaHei UI',21,'bold'))
+        family=self.db.get('font_family','Microsoft YaHei UI');size=self.db.get('font_size',10);self.font=(family,size)
+        for name in ('TkDefaultFont','TkTextFont','TkMenuFont','TkHeadingFont'):tkfont.nametofont(name).configure(family=family,size=size)
+        self.root.option_add('*Text.Font',self.font);self.root.option_add('*Button.Font',self.font)
+        s.configure('.',background=bg,foreground=fg,font=self.font);s.configure('TFrame',background=bg);s.configure('TLabel',background=bg,foreground=fg)
+        s.configure('Field.TLabel',font=(family,size,'bold'));s.configure('Muted.TLabel',foreground=muted);s.configure('Title.TLabel',font=(family,size+10,'bold'))
         s.configure('TButton',padding=(10,7),background=soft,foreground=fg,borderwidth=0);s.map('TButton',background=[('active',panel)])
         s.configure('Accent.TButton',background=accent,foreground='#ffffff');s.map('Accent.TButton',background=[('active',accent)])
-        s.configure('Treeview',background=panel,fieldbackground=panel,foreground=fg,rowheight=30,borderwidth=0);s.map('Treeview',background=[('selected',accent)],foreground=[('selected','#ffffff')]);s.configure('Treeview.Heading',background=soft,foreground=fg)
+        s.configure('Treeview',background=panel,fieldbackground=panel,foreground=fg,rowheight=max(30,size*2+8),borderwidth=0);s.map('Treeview',background=[('selected',accent)],foreground=[('selected','#ffffff')]);s.configure('Treeview.Heading',background=soft,foreground=fg)
         s.configure('TEntry',fieldbackground=panel,foreground=fg,insertcolor=fg);s.configure('TCombobox',fieldbackground=panel,foreground=fg,selectbackground=panel);s.map('TCombobox',fieldbackground=[('readonly',panel)],foreground=[('readonly',fg)]);self.root.configure(bg=bg)
     def build(self):
         self.style()
@@ -144,10 +249,9 @@ class App:
         head=ttk.Frame(self.root,padding=(16,13));head.pack(fill='x');ttk.Label(head,text='小说人设管理',style='Title.TLabel').pack(side='left')
         ttk.Label(head,text='  ·  写作资料工作台',style='Muted.TLabel').pack(side='left')
         ttk.Button(head,text='备份',command=self.backup).pack(side='right',padx=3);ttk.Button(head,text='导出 JSON',command=self.export).pack(side='right',padx=3)
-        nav=ttk.Frame(self.root,padding=(16,0,16,8));nav.pack(fill='x');self.nav={}
-        for i,(key,label) in enumerate([('fixed','固定人设'),('dynamic','变动人设'),('relations','人物关系'),('graph','关系图谱'),('place','地点图鉴'),('beast','异兽图鉴'),('settings','设置')]):
-            nav.columnconfigure(i,weight=1,uniform='tabs');b=ttk.Button(nav,text=label,command=lambda k=key:self.switch(k));b.grid(row=0,column=i,sticky='ew',padx=2);self.nav[key]=b
-        self.body=ttk.Frame(self.root,padding=(16,0,16,8));self.body.pack(fill='both',expand=True)
+        workspace=ttk.Frame(self.root);workspace.pack(fill='both',expand=True)
+        self.sidebar=ttk.Frame(workspace,width=164);self.sidebar.pack(side='left',fill='y');self.sidebar.pack_propagate(False)
+        self.pagehost=ttk.Frame(workspace,padding=(0,0,14,8));self.pagehost.pack(side='left',fill='both',expand=True)
         self.status=tk.StringVar(value='自动保存已启用');ttk.Label(self.root,textvariable=self.status,style='Muted.TLabel',padding=(16,6)).pack(fill='x')
         self.render()
     def queue(self):
@@ -163,20 +267,51 @@ class App:
             self.status.set('尚未保存：'+str(e));return False
     def switch(self,page):
         if not self.flush():return
-        self.page=page;self.eid=None;self.render()
+        if page in ('fixed','dynamic','relations','graph'):self.active_page='characters';self.subpage=page;self.settings_scope=None
+        elif page=='settings':self.settings_scope='global'
+        elif page=='page_settings':self.settings_scope='page'
+        else:self.active_page=page;self.settings_scope=None
+        self.page=self.subpage if self.active_page=='characters' else self.active_page
+        self.eid=None;self.render()
+    def page_name(self,key=None):
+        key=key or self.active_page
+        return next((p['name'] for p in self.db.pages() if p['id']==key),key)
+    def sidebar_view(self):
+        for w in self.sidebar.winfo_children():w.destroy()
+        ttk.Button(self.sidebar,text='全局设置',command=lambda:self.switch('settings')).pack(side='bottom',fill='x',padx=12,pady=10)
+        cv=tk.Canvas(self.sidebar,bg=self.theme[0],highlightthickness=0,width=164);cv.pack(fill='both',expand=True)
+        pages=[p for p in self.db.pages() if p.get('visible',True)]
+        for i,p in enumerate(pages):
+            y=12+i*56;active=p['id']==self.active_page and self.settings_scope!='global';color=p.get('color') or self.theme[4];tag=p['id']
+            cv.create_polygon(10,y,148,y,163,y+12,163,y+44,10,y+44,fill=color if active else self.theme[5],outline='',tags=tag)
+            cv.create_line(12,y+6,12,y+38,fill=color,width=4,tags=tag)
+            cv.create_text(26,y+22,text=p['name'],fill='white' if active else self.theme[2],anchor='w',width=122,font=self.font,tags=tag)
+            cv.tag_bind(tag,'<Button-1>',lambda e,k=p['id']:self.switch('fixed' if k=='characters' else k))
+        cv.configure(scrollregion=(0,0,164,56*len(pages)+24));cv.bind('<MouseWheel>',lambda e:cv.yview_scroll(-int(e.delta/120),'units'))
     def render(self):
         self.save_callback=None;self.job=None;self.loading=True
-        for w in self.body.winfo_children():w.destroy()
-        for k,b in self.nav.items():b.configure(style='Accent.TButton' if k==self.page else 'TButton')
+        for w in self.pagehost.winfo_children():w.destroy()
+        self.sidebar_view()
+        bar=ttk.Frame(self.pagehost,padding=(12,8));bar.pack(fill='x')
+        ttk.Label(bar,text='全局设置' if self.settings_scope=='global' else self.page_name(),style='Field.TLabel').pack(side='left')
+        if self.settings_scope:
+            ttk.Button(bar,text='返回资料',command=lambda:self.switch(self.subpage if self.active_page=='characters' else self.active_page)).pack(side='right')
+        else:ttk.Button(bar,text='页面设置',command=lambda:self.switch('page_settings')).pack(side='right')
+        if self.active_page=='characters' and self.settings_scope is None:
+            nav=ttk.Frame(self.pagehost,padding=(8,2,8,10));nav.pack(fill='x')
+            for i,(k,l) in enumerate([('fixed','固定人设'),('dynamic','变动人设'),('relations','人物关系'),('graph','关系图谱')]):
+                nav.columnconfigure(i,weight=1,uniform='tabs');ttk.Button(nav,text=l,style='Accent.TButton' if k==self.page else 'TButton',command=lambda k=k:self.switch(k)).grid(row=0,column=i,sticky='ew',padx=3)
+        self.body=ttk.Frame(self.pagehost);self.body.pack(fill='both',expand=True)
         try:
-            if self.page=='settings':self.settings()
-            elif self.page in ('place','beast'):self.encyclopedia()
+            if self.settings_scope=='global':self.settings()
+            elif self.settings_scope=='page':self.page_settings()
+            elif self.active_page!='characters':self.encyclopedia()
             else:self.characters_page()
         finally:self.loading=False
     def characters_page(self):
         left=ttk.Frame(self.body,padding=(4,6,10,6));left.pack(side='left',fill='y');left.configure(width=240)
         ttk.Label(left,text='人物列表',style='Field.TLabel').pack(anchor='w');self.query=tk.StringVar();ttk.Entry(left,textvariable=self.query,width=25).pack(fill='x',pady=6)
-        self.group_var=tk.StringVar(value=self.grouping);g=ttk.Combobox(left,textvariable=self.group_var,values=['自定义分组','阵营','属性','姓名'],state='readonly');g.pack(fill='x',pady=(0,8));g.bind('<<ComboboxSelected>>',self.change_group)
+        self.group_var=tk.StringVar(value=self.grouping);g=ttk.Combobox(left,textvariable=self.group_var,values=['姓名','阵营','属性','列表分类'],state='readonly');g.pack(fill='x',pady=(0,8));g.bind('<<ComboboxSelected>>',self.change_group)
         ttk.Button(left,text='＋ 新建人物',style='Accent.TButton',command=self.new_person).pack(fill='x',pady=(0,8))
         box=ttk.Frame(left);box.pack(fill='both',expand=True);self.tree=ttk.Treeview(box,show='tree',selectmode='browse',height=16);sc=ttk.Scrollbar(box,orient='vertical',command=self.tree.yview);sc.pack(side='right',fill='y');self.tree.configure(yscrollcommand=sc.set);self.tree.pack(side='left',fill='both',expand=True)
         self.people_count=ttk.Label(left,text='',style='Muted.TLabel');self.people_count.pack(anchor='w',pady=8)
@@ -184,10 +319,10 @@ class App:
         self.right=ttk.Frame(self.body,padding=(12,6));self.right.pack(side='left',fill='both',expand=True)
         if self.cid is None and self.db.people():self.cid=self.db.people()[0]['id'];self.fill_people()
         self.person_detail()
-    def change_group(self,e=None):self.grouping=self.group_var.get();self.db.set('grouping',self.grouping);self.fill_people()
+    def change_group(self,e=None):self.grouping=self.group_var.get();self.db.set('list_grouping',self.grouping);self.fill_people()
     def fill_people(self):
         self.tree.delete(*self.tree.get_children());q=self.query.get().casefold().strip();people=self.db.people();groups={};count=0
-        col={'自定义分组':'group_name','阵营':'faction','属性':'attribute'}.get(self.grouping)
+        col={'列表分类':'group_name','阵营':'faction','属性':'attribute'}.get(self.grouping)
         if col:
             order=self.db.get('options:group',[]) if col=='group_name' else self.db.get('options:'+col,[])
             ranks={label:i for i,label in enumerate(order)}
@@ -220,27 +355,22 @@ class App:
         if self.cid is None:
             ttk.Label(self.right,text='先创建一位人物，开始记录故事。',style='Title.TLabel').pack(anchor='center',pady=60);self.loading=False;return
         r=self.db.person(self.cid);self.person_title=ttk.Label(self.right,text=r['name'],style='Title.TLabel');self.person_title.pack(anchor='w')
-        ttk.Label(self.right,text='  ·  '.join(r[k] for k in ('age','faction','attribute','group_name') if r[k]),style='Muted.TLabel').pack(anchor='w',pady=(3,10))
+        ttk.Label(self.right,text='  ·  '.join(r[x['key']] for x in self.db.fields('meta') if x['key']!='name' and r[x['key']]),style='Muted.TLabel').pack(anchor='w',pady=(3,10))
         if self.page=='fixed':self.fixed_page(r)
         elif self.page=='dynamic':self.version_page(self.right,'character',r['id'],self.db.fields('dynamic'))
         elif self.page=='relations':self.relations_page(r)
         else:self.graph_page(r)
         self.loading=False
     def fixed_page(self,r):
-        f=ttk.Frame(self.right);f.pack(fill='x');meta={}
-        fields=[('name','角色名'),('age','初登场年龄～结局年龄'),('faction','阵营'),('attribute','属性'),('group_name','人物分组')]
-        for i,(k,label) in enumerate(fields):
-            col=i%3;row=i//3*2;ttk.Label(f,text=label,style='Field.TLabel').grid(row=row,column=col,sticky='w',padx=5,pady=4);var=tk.StringVar(value=r[k]);meta[k]=var
-            opts={'faction':'faction','attribute':'attribute','group_name':'group'}.get(k)
-            w=ttk.Combobox(f,textvariable=var,values=self.db.options(opts)) if opts else ttk.Entry(f,textvariable=var)
-            w.grid(row=row+1,column=col,sticky='ew',padx=5,pady=(0,9));f.columnconfigure(col,weight=1);var.trace_add('write',lambda *_:self.queue())
-        scroll=Scroll(self.right,self.theme[0]);scroll.pack(fill='both',expand=True);form=Form(scroll.inner,self.db.fields('fixed'),self.theme,self.queue,2);form.set(parse(r['fixed']))
-        baseline=[({k:v.get() for k,v in meta.items()},form.get())]
+        scroll=Scroll(self.right,self.theme[0]);scroll.pack(fill='both',expand=True)
+        f=ttk.Frame(scroll.inner);f.pack(fill='x');meta=Form(f,self.db.fields('meta'),self.theme,self.queue,2);meta.set(dict(r))
+        fields=ttk.Frame(scroll.inner);fields.pack(fill='x');form=Form(fields,self.db.fields('fixed'),self.theme,self.queue,2);form.set(parse(r['fixed']));self.meta_form=meta;self.fixed_form=form
+        baseline=[(meta.get(),form.get())]
         def save():
-            md={k:v.get().strip() for k,v in meta.items()};body=form.get()
+            md={k:r[k] for k,_ in META};md.update(meta.get());body=form.get()
             if not md['name']:raise ValueError('角色名不能为空')
-            if (md,body)==baseline[0]:return
-            self.db.update_person(r['id'],md,body);baseline[0]=(md,body);self.person_title.configure(text=md['name']);self.fill_people()
+            if (meta.get(),body)==baseline[0]:return
+            self.db.update_person(r['id'],md,body);baseline[0]=(meta.get(),body);self.person_title.configure(text=md['name']);self.fill_people()
         self.save_callback=save
     def version_page(self,parent,kind,oid,fields):
         bar=ttk.Frame(parent);bar.pack(fill='x',pady=(1,9));ttk.Label(bar,text='历史版本').pack(side='left',padx=(0,7));pick=ttk.Combobox(bar,state='readonly');pick.pack(side='left',fill='x',expand=True)
@@ -311,29 +441,18 @@ class App:
             self.save_callback=old_cb;win.destroy();self.person_detail()
         win.protocol('WM_DELETE_WINDOW',close)
     def graph_page(self,r):
-        bar=ttk.Frame(self.right);bar.pack(fill='x');mode=tk.StringVar(value='当前人物');ttk.Combobox(bar,textvariable=mode,values=['当前人物','全部人物'],state='readonly',width=14).pack(side='left');ttk.Label(bar,text='点击连线打开关系，点击节点切换人物。',style='Muted.TLabel').pack(side='left',padx=10)
-        box=ttk.Frame(self.right);box.pack(fill='both',expand=True,pady=8);can=tk.Canvas(box,bg=self.theme[1],highlightthickness=0);y=ttk.Scrollbar(box,orient='vertical',command=can.yview);x=ttk.Scrollbar(box,orient='horizontal',command=can.xview);can.configure(xscrollcommand=x.set,yscrollcommand=y.set);x.pack(side='bottom',fill='x');y.pack(side='right',fill='y');can.pack(fill='both',expand=True)
+        bar=ttk.Frame(self.right);bar.pack(fill='x');mode=tk.StringVar(value=self.graph_mode);ttk.Combobox(bar,textvariable=mode,values=['当前人物','全部人物'],state='readonly',width=14).pack(side='left',pady=4)
+        box=ttk.Frame(self.right);box.pack(fill='both',expand=True)
         def draw(*_):
-            can.delete('all');all_mode=mode.get()=='全部人物';ps=self.db.pairs(None if all_mode else r['id']);people={v['id']:v['name'] for v in self.db.people()};nodes=set(people) if all_mode else {r['id']};edges=[]
+            for w in box.winfo_children():w.destroy()
+            self.graph_mode=mode.get();all_mode=mode.get()=='全部人物';ps=self.db.pairs(None if all_mode else r['id']);people={v['id']:v['name'] for v in self.db.people()};nodes=set(people) if all_mode else {r['id']};edges=[]
             for p in ps:
-                nodes.update((p['a'],p['b']));vs=self.db.versions('pair',p['id']);edges.append((p,parse(vs[0]['body']).get('label','') if vs else '待填写'))
-            size=max(600,math.ceil(110*len(nodes)/math.pi)+154 if all_mode else 115*max(5,len(nodes)//2));cx=cy=size/2;coords={}
-            rest=sorted(nodes,key=lambda i:people[i]);radius=max(170,size/2-77)
-            if not all_mode:coords[r['id']]=(cx,cy);rest.remove(r['id'])
-            for i,n in enumerate(rest):
-                angle=2*math.pi*i/max(1,len(rest))-math.pi/2;coords[n]=(cx+radius*math.cos(angle),cy+radius*math.sin(angle))
+                nodes.update((p['a'],p['b']));vs=self.db.versions('pair',p['id']);edges.append((p['id'],p['a'],p['b'],parse(vs[0]['body']).get('label','') if vs else '待填写'))
             def goto(cid):self.cid=cid;self.fill_people();self.person_detail()
-            for p,label in edges:
-                a,b=coords[p['a']],coords[p['b']];tag='edge'+str(p['id']);can.create_line(*a,*b,fill=self.theme[3],width=2,activewidth=5,tags=tag);mx,my=(a[0]+b[0])/2,(a[1]+b[1])/2
-                if not all_mode or len(nodes)<15:can.create_text(mx,my,text=label,fill=self.theme[2],font=('Microsoft YaHei UI',9),tags=tag)
-                can.tag_bind(tag,'<Button-1>',lambda e,pid=p['id']:self.open_relation(pid))
-            for n,(px,py) in coords.items():
-                tag='node'+str(n);fill=self.theme[4] if n==r['id'] else self.theme[5];can.create_oval(px-48,py-24,px+48,py+24,fill=fill,outline=self.theme[4],width=1,tags=tag);can.create_text(px,py,text=people[n],fill='#fff' if n==r['id'] else self.theme[2],width=92,font=('Microsoft YaHei UI',10,'bold'),tags=tag);can.tag_bind(tag,'<Button-1>',lambda e,cid=n:goto(cid))
-            can.configure(scrollregion=(0,0,size,size));can.update_idletasks()
-            can.xview_moveto(max(0,(cx-can.winfo_width()/2)/size));can.yview_moveto(max(0,(cy-can.winfo_height()/2)/size))
-        mode.trace_add('write',draw);draw();can.bind('<MouseWheel>',lambda e:can.yview_scroll(-int(e.delta/120),'units'))
+            self.graph=GraphView(box,{n:people[n] for n in nodes},edges,r['id'],self.theme,goto,self.open_relation,all_mode);self.graph.pack(fill='both',expand=True)
+        mode.trace_add('write',draw);draw()
     def encyclopedia(self):
-        kind=self.page;left=ttk.Frame(self.body,padding=(5,5,10,5));left.pack(side='left',fill='y');name='地点' if kind=='place' else '异兽';ttk.Label(left,text=name+'列表',style='Field.TLabel').pack(anchor='w');q=tk.StringVar();ttk.Entry(left,textvariable=q,width=26).pack(fill='x',pady=7);tree=ttk.Treeview(left,show='tree',height=18);tree.pack(fill='both',expand=True,pady=(4,0));right=ttk.Frame(self.body,padding=12);right.pack(side='left',fill='both',expand=True)
+        kind=self.active_page;left=ttk.Frame(self.body,padding=(5,5,10,5));left.pack(side='left',fill='y');name='条目';ttk.Label(left,text=self.page_name(),style='Field.TLabel').pack(anchor='w');q=tk.StringVar();ttk.Entry(left,textvariable=q,width=24).pack(fill='x',pady=7);tree=ttk.Treeview(left,show='tree',height=18);tree.pack(fill='both',expand=True,pady=(4,0));right=ttk.Frame(self.body,padding=12);right.pack(side='left',fill='both',expand=True)
         def fill(*_):
             tree.delete(*tree.get_children())
             for row in self.db.rows('SELECT id,name FROM encyclopedia WHERE kind=? ORDER BY name',(kind,)):
@@ -350,7 +469,7 @@ class App:
         def detail():
             self.save_callback=None;self.loading=True
             for w in right.winfo_children():w.destroy()
-            if not self.eid:ttk.Label(right,text='新建或选择一个'+name+'图鉴。',style='Title.TLabel').pack(anchor='w');self.loading=False;return
+            if not self.eid:ttk.Label(right,text='新建或选择一个条目。',style='Title.TLabel').pack(anchor='w');self.loading=False;return
             row=self.db.row('SELECT * FROM encyclopedia WHERE id=?',(self.eid,));n=tk.StringVar(value=row['name']);ttk.Label(right,text=name+'名称',style='Field.TLabel').pack(anchor='w');ttk.Entry(right,textvariable=n).pack(fill='x',pady=6)
             picbar=ttk.Frame(right);picbar.pack(fill='x',pady=5);picture=ttk.Label(picbar,text=row['image_name'] or '尚未附图',style='Muted.TLabel');picture.pack(side='left');preview=ttk.Label(right);preview.pack(anchor='w')
             def show_image():
@@ -385,44 +504,125 @@ class App:
             if i!=self.eid and self.flush():self.eid=i;detail()
         q.trace_add('write',fill);tree.bind('<<TreeviewSelect>>',pick);fill();detail()
     def settings(self):
-        sc=Scroll(self.body,self.theme[0]);sc.pack(fill='both',expand=True);f=sc.inner;ttk.Label(f,text='选项与外观',style='Title.TLabel').pack(anchor='w',pady=8)
+        sc=Scroll(self.body,self.theme[0]);sc.pack(fill='both',expand=True);f=sc.inner;ttk.Label(f,text='外观与字体',style='Title.TLabel').pack(anchor='w',pady=8)
         color=ttk.Frame(f);color.pack(fill='x',pady=6)
         for name,palette in THEMES.items():
-            b=tk.Button(color,text=name,command=lambda n=name:self.change_theme(n),bg=palette[4],fg='white',relief='flat',padx=14,pady=9,font=('Microsoft YaHei UI',10));b.pack(side='left',padx=4)
-        ttk.Label(f,text='统一管理可选项（每行一个；已有角色使用的值仍会显示在下拉框）',style='Muted.TLabel').pack(anchor='w',pady=(12,2));opts=ttk.Frame(f);opts.pack(fill='x');of=Form(opts,[('faction','阵营'),('attribute','属性'),('group','人物分组')],self.theme,self.queue,3)
-        of.set({k:'\n'.join(self.db.get('options:'+k,[])) for k in ('faction','attribute','group')});base=[of.get()]
-        def save_opts():
-            data=of.get()
-            if data==base[0]:return
-            for k,val in data.items():self.db.set('options:'+k,list(dict.fromkeys(x.strip() for x in val.splitlines() if x.strip())))
-            base[0]=data
-        self.save_callback=save_opts
-        ttk.Label(f,text='自定义模板',style='Title.TLabel').pack(anchor='w',pady=(20,5));ttk.Label(f,text='添加、改名、排序、隐藏字段，不会删除既有字段内容。',style='Muted.TLabel').pack(anchor='w')
-        selected=tk.StringVar(value='fixed');bar=ttk.Frame(f);bar.pack(fill='x',pady=7)
-        for key,label in [('fixed','固定人设'),('dynamic','变动人设'),('place','地点图鉴'),('beast','异兽图鉴')]:ttk.Radiobutton(bar,text=label,value=key,variable=selected).pack(side='left',padx=(0,10))
-        tree=ttk.Treeview(f,columns=('name','visible'),show='headings',height=8);tree.heading('name',text='字段名称');tree.heading('visible',text='显示');tree.column('visible',width=90,stretch=False);tree.pack(fill='x');buttons=ttk.Frame(f);buttons.pack(fill='x',pady=8)
+            tk.Button(color,text=name,command=lambda n=name:self.change_theme(n),bg=palette[4],fg='white',relief='flat',padx=14,pady=9).pack(side='left',padx=4)
+        fonts=ttk.Frame(f);fonts.pack(fill='x',pady=12);ttk.Label(fonts,text='字体').pack(side='left',padx=(0,8))
+        family=tk.StringVar(value=self.font[0]);fontbox=ttk.Combobox(fonts,textvariable=family,values=sorted(set(tkfont.families())),state='readonly',width=30);fontbox.pack(side='left')
+        ttk.Label(fonts,text='字号').pack(side='left',padx=8);size=tk.StringVar(value=str(self.font[1]));sizebox=ttk.Combobox(fonts,textvariable=size,values=[9,10,11,12,13,14,16,18],state='readonly',width=6);sizebox.pack(side='left')
+        def font_changed(e=None):
+            if not self.flush():return
+            self.db.set('font_family',family.get());self.db.set('font_size',int(size.get()));self.build()
+        fontbox.bind('<<ComboboxSelected>>',font_changed);sizebox.bind('<<ComboboxSelected>>',font_changed)
+        ttk.Label(f,text='左侧标签页',style='Title.TLabel').pack(anchor='w',pady=(12,5))
+        ttk.Label(f,text='自己添加资料页，选择模板作为起点。隐藏标签后，可随时在这里恢复。',style='Muted.TLabel').pack(anchor='w',pady=5)
+        tree=ttk.Treeview(f,columns=('name','visible'),show='headings',height=9);tree.heading('name',text='页面名称');tree.heading('visible',text='显示');tree.column('visible',width=100,stretch=False);tree.pack(fill='x')
+        def refresh():
+            tree.delete(*tree.get_children())
+            for p in self.db.pages():tree.insert('','end',iid=p['id'],values=(p['name'],'显示' if p.get('visible',True) else '隐藏'))
+        def change(action):
+            pages=self.db.pages();sel=tree.selection()
+            if not sel:return
+            i=next(i for i,p in enumerate(pages) if p['id']==sel[0]);p=pages[i]
+            if action=='rename':
+                value=simpledialog.askstring('标签改名','页面名称',initialvalue=p['name'],parent=self.root)
+                if not value or not value.strip():return
+                p['name']=value.strip()
+            elif action=='color':
+                value=colorchooser.askcolor(p.get('color') or self.theme[4],parent=self.root,title='标签颜色')[1]
+                if not value:return
+                p['color']=value
+            elif action=='resetcolor':p['color']=''
+            elif action=='visible':p['visible']=not p.get('visible',True)
+            else:
+                j=i+(-1 if action=='up' else 1)
+                if j<0 or j>=len(pages):return
+                pages[i],pages[j]=pages[j],pages[i]
+            self.db.set('pages',pages);refresh();tree.selection_set(p['id']);self.sidebar_view();self.status.set('标签页设置已保存。')
+        buttons=ttk.Frame(f);buttons.pack(fill='x',pady=8)
+        ttk.Button(buttons,text='＋ 新建标签页',command=lambda:self.new_page(refresh)).pack(side='left',padx=3)
+        for a,l in [('rename','改名'),('up','上移'),('down','下移'),('color','颜色'),('resetcolor','跟随皮肤'),('visible','显示／隐藏')]:ttk.Button(buttons,text=l,command=lambda a=a:change(a)).pack(side='left',padx=3)
+        refresh()
+    def new_page(self,refresh):
+        win=tk.Toplevel(self.root);win.title('新建标签页');win.geometry('440x300');win.transient(self.root);win.grab_set()
+        f=ttk.Frame(win,padding=20);f.pack(fill='both',expand=True);ttk.Label(f,text='页面名称').pack(anchor='w');name=tk.StringVar();ttk.Entry(f,textvariable=name).pack(fill='x',pady=8)
+        ttk.Label(f,text='初始模板（以后可以修改）').pack(anchor='w');template=tk.StringVar(value='空白资料页');ttk.Combobox(f,textvariable=template,values=['空白资料页','地点图鉴','异兽图鉴'],state='readonly').pack(fill='x',pady=8)
+        def create():
+            if not name.get().strip():return
+            key='page_'+uuid.uuid4().hex;pages=self.db.pages();pages.append({'id':key,'name':name.get().strip(),'visible':True,'color':''})
+            preset={'地点图鉴':'place','异兽图鉴':'beast'}.get(template.get())
+            fields=[{'key':k,'label':l,'type':'paragraph','visible':True} for k,l in (TEMPLATES[preset] if preset else [('overview','内容'),('notes','备注')])]
+            with self.db.conn:
+                self.db.conn.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',('template:'+key,dump(fields)))
+                self.db.conn.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',('pages',dump(pages)))
+            win.destroy();refresh();self.sidebar_view();self.status.set('标签已建立，可进入页面设置修改字段。')
+        ttk.Button(f,text='创建',style='Accent.TButton',command=create).pack(anchor='e',pady=16)
+    def page_settings(self):
+        sc=Scroll(self.body,self.theme[0]);sc.pack(fill='both',expand=True);f=sc.inner
+        ttk.Label(f,text=self.page_name()+' · 页面设置',style='Title.TLabel').pack(anchor='w',pady=8)
+        ttk.Label(f,text='选择字段，调整名称、输入方式和选项。隐藏字段会保留已填内容。',style='Muted.TLabel').pack(anchor='w',pady=5)
+        choices=[('meta','基本信息'),('fixed','固定人设'),('dynamic','变动人设')] if self.active_page=='characters' else [(self.active_page,'资料字段')]
+        selected=tk.StringVar(value=choices[0][0]);bar=ttk.Frame(f);bar.pack(fill='x',pady=7)
+        for key,label in choices:ttk.Radiobutton(bar,text=label,value=key,variable=selected).pack(side='left',padx=(0,10))
+        tree=ttk.Treeview(f,columns=('name','type','visible'),show='headings',height=12)
+        for key,label in [('name','字段名称'),('type','输入方式'),('visible','显示')]:tree.heading(key,text=label)
+        tree.column('visible',width=80,stretch=False);tree.pack(fill='x');buttons=ttk.Frame(f);buttons.pack(fill='x',pady=8)
         def refresh(*_):
             tree.delete(*tree.get_children())
-            for i,field in enumerate(self.db.fields(selected.get(),True)):tree.insert('','end',iid=str(i),values=(field['label'],'显示' if field.get('visible',True) else '隐藏'))
+            for i,field in enumerate(self.db.fields(selected.get(),True)):tree.insert('','end',iid=str(i),values=(field['label'],INPUT_TYPES.get(field.get('type','text' if selected.get()=='meta' else 'paragraph')),'显示' if field.get('visible',True) else '隐藏'))
         def modify(action):
             fields=self.db.fields(selected.get(),True);sel=tree.selection();i=int(sel[0]) if sel else None
             if action=='add':
+                if selected.get()=='meta':
+                    selected.set('fixed');self.status.set('请在固定人设中添加自定义字段。');return
                 label=simpledialog.askstring('添加字段','字段名称',parent=self.root)
                 if not label or not label.strip():return
-                fields.append({'key':'custom_'+uuid.uuid4().hex,'label':label.strip(),'visible':True});i=len(fields)-1
+                fields.append({'key':'custom_'+uuid.uuid4().hex,'label':label.strip(),'visible':True,'type':'paragraph'});i=len(fields)-1
             elif i is None:return
-            elif action=='rename':
-                label=simpledialog.askstring('修改字段名','字段名称',initialvalue=fields[i]['label'],parent=self.root)
-                if not label or not label.strip():return
-                fields[i]['label']=label.strip()
-            elif action=='visible':fields[i]['visible']=not fields[i].get('visible',True)
+            elif action=='edit':self.edit_field(selected.get(),i,refresh);return
+            elif action=='visible':
+                if selected.get()=='meta' and fields[i]['key']=='name':self.status.set('角色名用于查找人物，保持显示。');return
+                fields[i]['visible']=not fields[i].get('visible',True)
             else:
                 j=i+(-1 if action=='up' else 1)
                 if j<0 or j>=len(fields):return
                 fields[i],fields[j]=fields[j],fields[i];i=j
             self.db.set('template:'+selected.get(),fields);refresh();tree.selection_set(str(i));self.status.set('模板已保存，已有字段内容保留。')
-        for action,label in [('add','＋ 添加'),('rename','改名'),('up','上移'),('down','下移'),('visible','显示／隐藏')]:ttk.Button(buttons,text=label,command=lambda a=action:modify(a)).pack(side='left',padx=3)
+        for action,label in [('add','＋ 添加字段'),('edit','编辑字段'),('up','上移'),('down','下移'),('visible','显示／隐藏')]:ttk.Button(buttons,text=label,command=lambda a=action:modify(a)).pack(side='left',padx=3)
+        tree.bind('<Double-1>',lambda e:modify('edit'))
+        if self.active_page=='characters':ttk.Label(f,text='“列表分类”只是你自定义的目录标签，默认隐藏；人物列表可按姓名、阵营或属性查看。',style='Muted.TLabel',wraplength=800).pack(anchor='w',pady=8)
         selected.trace_add('write',refresh);refresh()
+    def edit_field(self,key,index,refresh):
+        fields=self.db.fields(key,True);spec=fields[index];win=tk.Toplevel(self.root);win.title('编辑字段');win.geometry('500x540');win.transient(self.root);win.grab_set()
+        f=ttk.Frame(win,padding=20);f.pack(fill='both',expand=True);ttk.Label(f,text='字段名称').pack(anchor='w')
+        name=tk.StringVar(value=spec['label']);ttk.Entry(f,textvariable=name).pack(fill='x',pady=8)
+        ttk.Label(f,text='输入方式').pack(anchor='w');kind=tk.StringVar(value=INPUT_TYPES[spec.get('type','text' if key=='meta' else 'paragraph')]);ttk.Combobox(f,textvariable=kind,values=list(INPUT_TYPES.values()),state='readonly').pack(fill='x',pady=8)
+        ttk.Label(f,text='下拉选项（每行一个）').pack(anchor='w');options=tk.Text(f,height=8,wrap='word',bg=self.theme[1],fg=self.theme[2],insertbackground=self.theme[2],relief='flat');options.pack(fill='both',expand=True,pady=8)
+        oldkey={'faction':'faction','attribute':'attribute','group_name':'group'}.get(spec['key'])
+        opts=spec.get('options',self.db.options(oldkey)[1:] if oldkey and key=='meta' else [])
+        options.insert('1.0','\n'.join(opts));options.edit_modified(False)
+        custom=tk.BooleanVar(value=spec.get('allow_custom',True));check=ttk.Checkbutton(f,text='允许输入选项以外的文字',variable=custom);check.pack(anchor='w')
+        hint=tk.StringVar(value='修改后自动保存');ttk.Label(f,textvariable=hint,style='Muted.TLabel').pack(anchor='w',pady=10);job=[None]
+        def save():
+            job[0]=None
+            if not name.get().strip():hint.set('字段名称不能为空');return False
+            mode=next(k for k,v in INPUT_TYPES.items() if v==kind.get());current=self.db.fields(key,True)
+            current[index].update(label=name.get().strip(),type=mode,options=list(dict.fromkeys(x.strip() for x in options.get('1.0','end-1c').splitlines() if x.strip())),allow_custom=custom.get())
+            self.db.set('template:'+key,current);hint.set('已自动保存');refresh();return True
+        def queue(*_):
+            if job[0]:win.after_cancel(job[0])
+            job[0]=win.after(400,save)
+        def type_changed(*_):
+            choice=kind.get()==INPUT_TYPES['choice'];options.configure(state='normal' if choice else 'disabled');check.configure(state='normal' if choice else 'disabled');queue()
+        def text_changed(e=None):
+            if options.edit_modified():options.edit_modified(False);queue()
+        def close():
+            if job[0]:win.after_cancel(job[0]);job[0]=None
+            if save():win.destroy()
+        name.trace_add('write',queue);kind.trace_add('write',type_changed);custom.trace_add('write',queue);options.bind('<<Modified>>',text_changed)
+        choice=kind.get()==INPUT_TYPES['choice'];options.configure(state='normal' if choice else 'disabled');check.configure(state='normal' if choice else 'disabled')
+        ttk.Button(f,text='完成',command=close).pack(anchor='e');win.protocol('WM_DELETE_WINDOW',close)
     def change_theme(self,name):
         if not self.flush():return
         self.theme_name=name;self.theme=THEMES[name];self.db.set('theme',name);self.build()
@@ -452,4 +652,3 @@ if __name__=='__main__':
     if '--self-test' in sys.argv:self_test()
     else:
         root=tk.Tk();db=DB(BASE/'characters.sqlite3');App(root,db);root.mainloop()
-
